@@ -869,6 +869,460 @@ class PolarElasticityVisualizer:
 
         return fig
 
+    # ===================== 贝叶斯脂质池 + 纤维帽置信带宽 =====================
+
+    def _add_confidence_belt_polar(
+        self,
+        fig: go.Figure,
+        boundary_p10: np.ndarray,
+        boundary_mean: np.ndarray,
+        boundary_p90: np.ndarray,
+        theta: np.ndarray,
+        fill_color: str = "rgba(255, 0, 180, 0.18)",
+        line_color_mean: str = "rgba(255, 60, 200, 1.0)",
+        line_color_quantile: str = "rgba(255, 120, 220, 0.9)",
+        name_prefix: str = "LipidCore",
+        showlegend: bool = True,
+    ) -> go.Figure:
+        """
+        在极坐标图上叠映 P10/P90 概率分位数围合的半透明荧光置信带宽信封
+
+        Args:
+            fig: 目标图表
+            boundary_p10: P10 分位数边界深度 [num_lines] mm
+            boundary_mean: 均值边界深度 [num_lines] mm
+            boundary_p90: P90 分位数边界深度 [num_lines] mm
+            theta: 扫描线弧度 [num_lines]
+            fill_color: 荧光半透明填充色（建议品红/洋红）
+            line_color_mean: 均值边界实线颜色
+            line_color_quantile: P10/P90 虚线颜色
+            name_prefix: 图例名前缀
+            showlegend: 是否显示图例
+
+        Returns:
+            更新后的 Figure
+        """
+        def _to_closed_xy(r: np.ndarray, t: np.ndarray):
+            x = r * np.cos(t)
+            y = r * np.sin(t)
+            return (
+                np.append(x, x[0]),
+                np.append(y, y[0]),
+            )
+
+        # ---- P10/P90 填充带：两个闭合环（先 P10 正向，再 P90 反向）----
+        x_p10, y_p10 = _to_closed_xy(boundary_p10, theta)
+        x_p90, y_p90 = _to_closed_xy(boundary_p90, theta)
+        fill_x = np.concatenate([x_p10, x_p90[::-1]])
+        fill_y = np.concatenate([y_p10, y_p90[::-1]])
+
+        fig.add_trace(
+            go.Scatter(
+                x=fill_x,
+                y=fill_y,
+                mode="lines",
+                fill="toself",
+                fillcolor=fill_color,
+                line=dict(width=0),
+                name=f"{name_prefix} P10-P90 置信带宽",
+                legendgroup=name_prefix,
+                showlegend=showlegend,
+                hovertemplate=f"{name_prefix} P10-P90 置信带<extra></extra>",
+            )
+        )
+
+        # ---- P10 虚线 ----
+        fig.add_trace(
+            go.Scatter(
+                x=x_p10,
+                y=y_p10,
+                mode="lines",
+                line=dict(color=line_color_quantile, width=1.3, dash="dash"),
+                name=f"{name_prefix} P10 边界",
+                legendgroup=name_prefix,
+                showlegend=showlegend,
+                hovertemplate=f"{name_prefix} P10: %{{text}} mm<extra></extra>",
+                text=[f"{v:.3f}" for v in np.append(boundary_p10, boundary_p10[0])],
+            )
+        )
+
+        # ---- 均值实线（高荧光色）----
+        x_m, y_m = _to_closed_xy(boundary_mean, theta)
+        fig.add_trace(
+            go.Scatter(
+                x=x_m,
+                y=y_m,
+                mode="lines",
+                line=dict(color=line_color_mean, width=2.4),
+                name=f"{name_prefix} 均值边界",
+                legendgroup=name_prefix,
+                showlegend=showlegend,
+                hovertemplate=f"{name_prefix} 均值: %{{text}} mm<extra></extra>",
+                text=[f"{v:.3f}" for v in np.append(boundary_mean, boundary_mean[0])],
+            )
+        )
+
+        # ---- P90 虚线 ----
+        fig.add_trace(
+            go.Scatter(
+                x=x_p90,
+                y=y_p90,
+                mode="lines",
+                line=dict(color=line_color_quantile, width=1.3, dash="dash"),
+                name=f"{name_prefix} P90 边界",
+                legendgroup=name_prefix,
+                showlegend=showlegend,
+                hovertemplate=f"{name_prefix} P90: %{{text}} mm<extra></extra>",
+                text=[f"{v:.3f}" for v in np.append(boundary_p90, boundary_p90[0])],
+            )
+        )
+
+        return fig
+
+    def _add_confidence_belt_unrolled(
+        self,
+        fig: go.Figure,
+        boundary_p10: np.ndarray,
+        boundary_mean: np.ndarray,
+        boundary_p90: np.ndarray,
+        theta_deg: np.ndarray,
+        fill_color: str = "rgba(255, 0, 180, 0.18)",
+        line_color_mean: str = "rgba(255, 60, 200, 1.0)",
+        line_color_quantile: str = "rgba(255, 120, 220, 0.9)",
+        name_prefix: str = "LipidCore",
+        showlegend: bool = True,
+    ) -> go.Figure:
+        """
+        在展开式视图（θ-depth 矩形）上叠映 P10/P90 置信带宽
+        """
+        # 扩展为周期连续（0° 与 360° 两端相等）
+        def _extend(arr):
+            return np.concatenate([arr, [arr[0]]])
+
+        t_ext = np.concatenate([theta_deg, [360.0]])
+        p10_e = _extend(boundary_p10)
+        m_e = _extend(boundary_mean)
+        p90_e = _extend(boundary_p90)
+
+        # P10 -> P90 填充带
+        fig.add_trace(
+            go.Scatter(
+                x=np.concatenate([t_ext, t_ext[::-1]]),
+                y=np.concatenate([p10_e, p90_e[::-1]]),
+                mode="lines",
+                fill="toself",
+                fillcolor=fill_color,
+                line=dict(width=0),
+                name=f"{name_prefix} P10-P90 置信带宽",
+                legendgroup=name_prefix,
+                showlegend=showlegend,
+                hovertemplate=f"{name_prefix} P10-P90 置信带<extra></extra>",
+            )
+        )
+
+        fig.add_trace(
+            go.Scatter(
+                x=t_ext, y=p10_e, mode="lines",
+                line=dict(color=line_color_quantile, width=1.3, dash="dash"),
+                name=f"{name_prefix} P10 边界", legendgroup=name_prefix, showlegend=showlegend,
+                hovertemplate=f"{name_prefix} P10: %{{y:.3f}} mm @ %{{x:.1f}}°<extra></extra>",
+            )
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=t_ext, y=m_e, mode="lines",
+                line=dict(color=line_color_mean, width=2.4),
+                name=f"{name_prefix} 均值边界", legendgroup=name_prefix, showlegend=showlegend,
+                hovertemplate=f"{name_prefix} 均值: %{{y:.3f}} mm @ %{{x:.1f}}°<extra></extra>",
+            )
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=t_ext, y=p90_e, mode="lines",
+                line=dict(color=line_color_quantile, width=1.3, dash="dash"),
+                name=f"{name_prefix} P90 边界", legendgroup=name_prefix, showlegend=showlegend,
+                hovertemplate=f"{name_prefix} P90: %{{y:.3f}} mm @ %{{x:.1f}}°<extra></extra>",
+            )
+        )
+
+        return fig
+
+    def create_lipid_posterior_polar_chart(
+        self,
+        bayes_result,
+        layer_data: Optional[dict] = None,
+        title: Optional[str] = None,
+    ) -> go.Figure:
+        """
+        脂质池后验概率热力图 + P10/P90 脂质核心置信带宽 + 常规分层线
+
+        Args:
+            bayes_result: LipidPoolBayesianResult
+            layer_data: 常规血管分层数据 (可选)
+
+        Returns:
+            Plotly Figure
+        """
+        num_lines = bayes_result.num_lines
+        depths = np.arange(bayes_result.num_windows)  # placeholder，需要调用方传
+        # 如果 bayes_result 没带 depth_centers 就用 0..num_windows 的索引做占位
+        lipid_mean = bayes_result.lipid_posterior_mean
+        W = lipid_mean.shape[1]
+        depth_placeholder = np.linspace(self.config.min_radius, self.config.max_radius, W)
+
+        X, Y, Z = self._polar_to_cartesian(lipid_mean, depth_placeholder, num_lines)
+
+        fig = go.Figure()
+
+        # ---- 脂质池概率热力图 ----
+        fig.add_trace(
+            go.Heatmap(
+                z=Z,
+                x=X[0, :],
+                y=Y[:, 0],
+                colorscale="Magma",
+                zmin=0.0,
+                zmax=1.0,
+                colorbar=dict(
+                    title=dict(text="P(Lipid)", side="right"),
+                    thickness=15,
+                ) if self.config.show_colorbar else None,
+                hovertemplate="X: %{x:.2f} mm<br>Y: %{y:.2f} mm<br>Lipid 概率: %{z:.3f}<extra></extra>",
+                name="脂质池后验概率",
+            )
+        )
+
+        # ---- 常规硬度分层线 ----
+        if layer_data is not None and self.config.show_layers:
+            fig = self._add_layer_boundaries_polar(fig, layer_data)
+
+        # ---- 脂质核心边界 P10-P90 置信带宽（荧光品红）----
+        theta = np.linspace(0, 2 * np.pi, num_lines, endpoint=False)
+        fig = self._add_confidence_belt_polar(
+            fig,
+            boundary_p10=bayes_result.lipid_core_boundary_depth_p10,
+            boundary_mean=bayes_result.lipid_core_boundary_depth_mean,
+            boundary_p90=bayes_result.lipid_core_boundary_depth_p90,
+            theta=theta,
+            fill_color="rgba(255, 0, 180, 0.18)",
+            line_color_mean="rgba(255, 60, 200, 1.0)",
+            line_color_quantile="rgba(255, 120, 220, 0.9)",
+            name_prefix="脂质核心",
+            showlegend=True,
+        )
+
+        # ---- 纤维帽厚度：内膜外缘到脂质核心外缘之间的置信带（电青色）----
+        if layer_data is not None and "intima_boundary" in layer_data:
+            intima = np.asarray(layer_data["intima_boundary"])
+            if len(intima) == num_lines:
+                cap_p10 = intima + bayes_result.fibrous_cap_thickness_p10
+                cap_mean = intima + bayes_result.fibrous_cap_thickness_mean
+                cap_p90 = intima + bayes_result.fibrous_cap_thickness_p90
+                fig = self._add_confidence_belt_polar(
+                    fig,
+                    boundary_p10=cap_p10,
+                    boundary_mean=cap_mean,
+                    boundary_p90=cap_p90,
+                    theta=theta,
+                    fill_color="rgba(0, 220, 255, 0.18)",
+                    line_color_mean="rgba(0, 200, 255, 1.0)",
+                    line_color_quantile="rgba(120, 230, 255, 0.9)",
+                    name_prefix="纤维帽",
+                    showlegend=True,
+                )
+
+        fig = self._apply_polar_cartesian_layout(
+            fig,
+            title or "贝叶斯脂质池后验概率 + 置信带宽 (极坐标)",
+        )
+        # 重新启用图例（apply 里关了）
+        fig.update_layout(showlegend=True, legend=dict(x=1.02, y=1, bgcolor="rgba(255,255,255,0.85)"))
+        fig.update_layout(width=720, height=680)
+
+        return fig
+
+    def create_lipid_posterior_unrolled_chart(
+        self,
+        bayes_result,
+        layer_data: Optional[dict] = None,
+        title: Optional[str] = None,
+    ) -> go.Figure:
+        """
+        脂质池后验概率展开式视图 + P10/P90 置信带宽
+        """
+        num_lines = bayes_result.num_lines
+        lipid_mean = bayes_result.lipid_posterior_mean
+        W = lipid_mean.shape[1]
+        depth_axis = np.linspace(self.config.min_radius, self.config.max_radius, W)
+        theta_deg = np.linspace(0, 360, num_lines, endpoint=False)
+
+        fig = go.Figure()
+
+        fig.add_trace(
+            go.Heatmap(
+                z=lipid_mean.T,
+                x=theta_deg,
+                y=depth_axis,
+                colorscale="Magma",
+                zmin=0.0,
+                zmax=1.0,
+                colorbar=dict(
+                    title=dict(text="P(Lipid)", side="right"),
+                    thickness=15,
+                ) if self.config.show_colorbar else None,
+                hovertemplate="角度: %{x:.1f}°<br>深度: %{y:.2f} mm<br>Lipid 概率: %{z:.3f}<extra></extra>",
+                name="脂质池后验概率",
+            )
+        )
+
+        if layer_data is not None and self.config.show_layers:
+            fig = self._add_layer_boundaries_unrolled(fig, layer_data, theta_deg)
+
+        # 脂质核心置信带（品红荧光）
+        fig = self._add_confidence_belt_unrolled(
+            fig,
+            boundary_p10=bayes_result.lipid_core_boundary_depth_p10,
+            boundary_mean=bayes_result.lipid_core_boundary_depth_mean,
+            boundary_p90=bayes_result.lipid_core_boundary_depth_p90,
+            theta_deg=theta_deg,
+            fill_color="rgba(255, 0, 180, 0.18)",
+            line_color_mean="rgba(255, 60, 200, 1.0)",
+            line_color_quantile="rgba(255, 120, 220, 0.9)",
+            name_prefix="脂质核心",
+            showlegend=True,
+        )
+
+        # 纤维帽置信带（电青荧光）
+        if layer_data is not None and "intima_boundary" in layer_data:
+            intima = np.asarray(layer_data["intima_boundary"])
+            if len(intima) == num_lines:
+                cap_p10 = intima + bayes_result.fibrous_cap_thickness_p10
+                cap_mean = intima + bayes_result.fibrous_cap_thickness_mean
+                cap_p90 = intima + bayes_result.fibrous_cap_thickness_p90
+                fig = self._add_confidence_belt_unrolled(
+                    fig,
+                    boundary_p10=cap_p10,
+                    boundary_mean=cap_mean,
+                    boundary_p90=cap_p90,
+                    theta_deg=theta_deg,
+                    fill_color="rgba(0, 220, 255, 0.18)",
+                    line_color_mean="rgba(0, 200, 255, 1.0)",
+                    line_color_quantile="rgba(120, 230, 255, 0.9)",
+                    name_prefix="纤维帽",
+                    showlegend=True,
+                )
+
+        fig = self._apply_unrolled_layout(
+            fig,
+            title or "贝叶斯脂质池后验概率 + 置信带宽 (展开图)",
+        )
+        fig.update_layout(
+            showlegend=True,
+            legend=dict(x=1.02, y=1, bgcolor="rgba(255,255,255,0.85)"),
+            width=960, height=560,
+        )
+
+        return fig
+
+    def create_risk_summary_chart(
+        self,
+        bayes_result,
+        title: Optional[str] = None,
+    ) -> go.Figure:
+        """
+        纤维帽厚度 + 风险分级汇总图（P10/P90 置信带 + 风险彩色分段）
+
+        Args:
+            bayes_result: LipidPoolBayesianResult
+
+        Returns:
+            Plotly Figure
+        """
+        num_lines = bayes_result.num_lines
+        theta_deg = np.linspace(0, 360, num_lines, endpoint=False)
+
+        cap_mean = bayes_result.fibrous_cap_thickness_mean
+        cap_p10 = bayes_result.fibrous_cap_thickness_p10
+        cap_p90 = bayes_result.fibrous_cap_thickness_p90
+        risk = bayes_result.risk_levels
+
+        fig = go.Figure()
+
+        # 置信带
+        t_ext = np.concatenate([theta_deg, [360.0]])
+        def _e(a): return np.concatenate([a, [a[0]]])
+        p10e = _e(cap_p10)
+        me = _e(cap_mean)
+        p90e = _e(cap_p90)
+
+        fig.add_trace(
+            go.Scatter(
+                x=np.concatenate([t_ext, t_ext[::-1]]),
+                y=np.concatenate([p10e, p90e[::-1]]),
+                mode="lines",
+                fill="toself",
+                fillcolor="rgba(255, 180, 0, 0.22)",
+                line=dict(width=0),
+                name="纤维帽厚度 P10-P90",
+                hovertemplate="P10-P90 置信带<extra></extra>",
+            )
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=t_ext, y=p10e, mode="lines",
+                line=dict(color="rgba(255, 140, 0, 0.8)", width=1.2, dash="dash"),
+                name="P10",
+            )
+        )
+
+        # 均值按 risk 分段染色
+        colors = {"low": "rgba(0, 180, 0, 1.0)", "moderate": "rgba(255, 170, 0, 1.0)", "high": "rgba(220, 0, 0, 1.0)"}
+        names = {"low": "低风险", "moderate": "中风险", "high": "高风险"}
+        for level in ("low", "moderate", "high"):
+            mask = risk == level
+            if not np.any(mask):
+                continue
+            seg_x = [theta_deg[i] for i, m in enumerate(mask) if m]
+            seg_y = [cap_mean[i] for i, m in enumerate(mask) if m]
+            fig.add_trace(
+                go.Scatter(
+                    x=seg_x, y=seg_y, mode="lines+markers",
+                    line=dict(color=colors[level], width=2.6),
+                    marker=dict(size=4.2, color=colors[level], line=dict(width=0.8, color="white")),
+                    name=names[level],
+                    hovertemplate=f"{names[level]}<br>角度: %{{x:.1f}}°<br>纤维帽: %{{y:.3f}} mm<extra></extra>",
+                )
+            )
+
+        fig.add_trace(
+            go.Scatter(
+                x=t_ext, y=p90e, mode="lines",
+                line=dict(color="rgba(255, 140, 0, 0.8)", width=1.2, dash="dash"),
+                name="P90",
+            )
+        )
+
+        # 参考阈值线
+        for th, label, c in [(0.65, "厚帽安全线 (0.65mm)", "rgba(0,180,0,0.45)"),
+                             (0.3, "薄帽预警线 (0.3mm)", "rgba(255,150,0,0.55)"),
+                             (0.15, "破裂高危线 (0.15mm)", "rgba(220,0,0,0.7)")]:
+            fig.add_hline(y=th, line_dash="dash", line_color=c, annotation_text=label,
+                          annotation_position="bottom right")
+
+        fig.update_layout(
+            title=title or "纤维帽厚度概率带宽 + 破裂风险分级汇总",
+            xaxis=dict(title="角度 (°)", range=[0, 360], showgrid=True, gridcolor="lightgray"),
+            yaxis=dict(title="纤维帽厚度 (mm)", showgrid=True, gridcolor="lightgray"),
+            paper_bgcolor=self.config.paper_bgcolor,
+            plot_bgcolor=self.config.background_color,
+            showlegend=True,
+            legend=dict(x=1.02, y=1, bgcolor="rgba(255,255,255,0.9)"),
+            width=960, height=560,
+            hovermode="x unified",
+        )
+
+        return fig
+
     @staticmethod
     def save_figure(fig: go.Figure, filepath: str, format: str = "html"):
         """

@@ -4,8 +4,9 @@ from .rf_signal import IVUSSignalLoader, RFSlice, AcousticShadowDetector
 from .hilbert_transform import HilbertProcessor, NURDCorrector
 from .cross_correlation import StrainCalculator
 from .polar_visualization import PolarElasticityVisualizer
+from .bayesian_inference import LipidPoolBayesianClassifier, LipidPoolBayesianResult
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 __all__ = [
     "IVUSSignalLoader",
     "RFSlice",
@@ -14,4 +15,6 @@ __all__ = [
     "NURDCorrector",
     "StrainCalculator",
     "PolarElasticityVisualizer",
+    "LipidPoolBayesianClassifier",
+    "LipidPoolBayesianResult",
 ]

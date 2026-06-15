@@ -31,6 +31,7 @@ from ivus_elasticity.polar_visualization import (
     PolarElasticityVisualizer,
     VisualizationConfig,
 )
+from ivus_elasticity.bayesian_inference import LipidPoolBayesianClassifier
 
 
 def run_synthetic_demo(output_dir: str = "output"):
@@ -46,7 +47,7 @@ def run_synthetic_demo(output_dir: str = "output"):
 
     os.makedirs(output_dir, exist_ok=True)
 
-    print("\n[1/6] 生成合成 RF 数据...")
+    print("\n[1/7] 生成合成 RF 数据...")
     num_frames = 5
     num_lines = 256
     num_samples = 2048
@@ -66,7 +67,7 @@ def run_synthetic_demo(output_dir: str = "output"):
     print(f"  每帧 {num_lines} 条扫描线 × {num_samples} 采样点")
     print(f"  采样频率: {sampling_freq/1e6:.1f} MHz")
 
-    print("\n[2/6] Hilbert 变换提取包络...")
+    print("\n[2/7] Hilbert 变换提取包络...")
     hilbert_processor = HilbertProcessor()
     envelope_frames = []
     for i, rf_frame in enumerate(rf_frames):
@@ -77,7 +78,7 @@ def run_synthetic_demo(output_dir: str = "output"):
     is_nurd, nurd_score = detect_nurd_artifact(envelope_frames[0].envelope)
     print(f"  NURD 检测: {'存在' if is_nurd else '无明显'} (评分: {nurd_score:.3f})")
 
-    print("\n[3/6] NURD 畸变校正...")
+    print("\n[3/7] NURD 畸变校正...")
     nurd_corrector = NURDCorrector(
         num_lines_target=num_lines,
         correlation_window=128,
@@ -89,7 +90,7 @@ def run_synthetic_demo(output_dir: str = "output"):
         corrected_frames.append(corrected)
         print(f"  帧 {i}: NURD 校正完成")
 
-    print("\n[4/6] 时域互相关应变计算...")
+    print("\n[4/7] 时域互相关应变计算...")
     strain_calculator = StrainCalculator(
         window_size=64,
         window_overlap=0.75,
@@ -124,7 +125,7 @@ def run_synthetic_demo(output_dir: str = "output"):
             f"有效应变均值={np.mean(valid_strain) if len(valid_strain) > 0 else 'N/A':.6f}"
         )
 
-    print("\n[5/6] 血管壁分层与弹性系数计算...")
+    print("\n[5/7] 血管壁分层与弹性系数计算...")
     segmenter = VesselLayerSegmenter()
 
     if strain_results:
@@ -145,7 +146,7 @@ def run_synthetic_demo(output_dir: str = "output"):
         layer_data = None
         elasticity_map = None
 
-    print("\n[6/6] 生成可视化图表...")
+    print("\n[6/7] 生成基础可视化图表...")
     viz_config = VisualizationConfig(
         title="IVUS 血管壁弹性分析",
         color_scale_strain="RdBu_r",
@@ -178,7 +179,8 @@ def run_synthetic_demo(output_dir: str = "output"):
     visualizer.save_figure(ivus_unrolled_fig, ivus_unrolled_path, format="html")
     print(f"  IVUS 展开图像: {ivus_unrolled_path}")
 
-    if strain_results:
+    bayes_result = None
+    if strain_results and elasticity_map is not None:
         strain_fig = visualizer.create_strain_polar_chart(
             strain_results[0],
             layer_data=layer_data,
@@ -188,17 +190,16 @@ def run_synthetic_demo(output_dir: str = "output"):
         visualizer.save_figure(strain_fig, strain_path, format="html")
         print(f"  应变分布图: {strain_path}")
 
-        if elasticity_map is not None:
-            elastic_fig = visualizer.create_elasticity_polar_chart(
-                elasticity_map,
-                strain_results[0].depth_centers,
-                strain_results[0].num_lines,
-                layer_data=layer_data,
-                title="血管壁弹性系数分布",
-            )
-            elastic_path = os.path.join(output_dir, "elasticity_distribution.html")
-            visualizer.save_figure(elastic_fig, elastic_path, format="html")
-            print(f"  弹性分布图: {elastic_path}")
+        elastic_fig = visualizer.create_elasticity_polar_chart(
+            elasticity_map,
+            strain_results[0].depth_centers,
+            strain_results[0].num_lines,
+            layer_data=layer_data,
+            title="血管壁弹性系数分布",
+        )
+        elastic_path = os.path.join(output_dir, "elasticity_distribution.html")
+        visualizer.save_figure(elastic_fig, elastic_path, format="html")
+        print(f"  弹性分布图: {elastic_path}")
 
         ts_fig = visualizer.create_strain_time_series(
             strain_results,
@@ -208,17 +209,72 @@ def run_synthetic_demo(output_dir: str = "output"):
         visualizer.save_figure(ts_fig, ts_path, format="html")
         print(f"  应变时间序列: {ts_path}")
 
-        if elasticity_map is not None:
-            multi_fig = visualizer.create_multi_panel_figure(
-                strain_results[0],
-                envelope_frames[0].envelope,
-                sampling_freq,
-                elasticity_map=elasticity_map,
-                layer_data=layer_data,
-            )
-            multi_path = os.path.join(output_dir, "multi_panel_view.html")
-            visualizer.save_figure(multi_fig, multi_path, format="html")
-            print(f"  多面板视图: {multi_path}")
+        multi_fig = visualizer.create_multi_panel_figure(
+            strain_results[0],
+            envelope_frames[0].envelope,
+            sampling_freq,
+            elasticity_map=elasticity_map,
+            layer_data=layer_data,
+        )
+        multi_path = os.path.join(output_dir, "multi_panel_view.html")
+        visualizer.save_figure(multi_fig, multi_path, format="html")
+        print(f"  多面板视图: {multi_path}")
+
+        # --- 贝叶斯推断 ---
+        print("\n[7/7] 贝叶斯脂质池推断 + P10/P90 置信带宽图（MCMC 抽样，约耗时 2-4 分钟）...")
+        classifier = LipidPoolBayesianClassifier(
+            mcmc_samples=600,
+            burn_in_ratio=0.5,
+            thinning=2,
+            proposal_std=0.18,
+            spatial_prior_strength=1.0,
+            gradient_prior_strength=2.0,
+            seed=20260615,
+        )
+        sr = strain_results[0]
+        bayes_result = classifier.infer(
+            strain_matrix=sr.strain,
+            elasticity_map=elasticity_map,
+            depth_centers=sr.depth_centers,
+            shadow_mask=sr.shadow_mask,
+        )
+        lipid_valid = bayes_result.lipid_posterior_mean[np.isfinite(bayes_result.lipid_posterior_mean)]
+        mean_cap = np.nanmean(bayes_result.fibrous_cap_thickness_mean)
+        high = np.sum(bayes_result.risk_levels == "high")
+        mod = np.sum(bayes_result.risk_levels == "moderate")
+        low = np.sum(bayes_result.risk_levels == "low")
+        print(f"  MCMC 样本存储: {bayes_result.samples_stored}, 接受率: {bayes_result.acceptance_rate:.3f}")
+        print(f"  脂质池概率均值: {np.mean(lipid_valid) if len(lipid_valid) > 0 else 'N/A':.3f}")
+        print(f"  平均纤维帽厚度: {mean_cap:.3f} mm")
+        print(f"  风险分级: 高危={high}, 中危={mod}, 低危={low}")
+
+        lipid_polar = visualizer.create_lipid_posterior_polar_chart(
+            bayes_result,
+            layer_data=layer_data,
+            title="脂质池后验概率 + P10/P90 置信带宽 (极坐标)",
+        )
+        lipid_polar_path = os.path.join(output_dir, "lipid_bayesian_polar.html")
+        visualizer.save_figure(lipid_polar, lipid_polar_path, format="html")
+        print(f"  脂质池极坐标置信带宽图: {lipid_polar_path}")
+
+        lipid_unrolled = visualizer.create_lipid_posterior_unrolled_chart(
+            bayes_result,
+            layer_data=layer_data,
+            title="脂质池后验概率 + P10/P90 置信带宽 (展开图)",
+        )
+        lipid_unrolled_path = os.path.join(output_dir, "lipid_bayesian_unrolled.html")
+        visualizer.save_figure(lipid_unrolled, lipid_unrolled_path, format="html")
+        print(f"  脂质池展开式置信带宽图: {lipid_unrolled_path}")
+
+        risk_fig = visualizer.create_risk_summary_chart(
+            bayes_result,
+            title="纤维帽厚度概率带宽 + 破裂风险分级汇总",
+        )
+        risk_path = os.path.join(output_dir, "risk_fibrous_cap_summary.html")
+        visualizer.save_figure(risk_fig, risk_path, format="html")
+        print(f"  风险汇总图: {risk_path}")
+    else:
+        print("\n[7/7] 贝叶斯脂质池推断: 无有效应变/弹性数据，已跳过")
 
     print("\n" + "=" * 60)
     print("演示完成！输出目录:", os.path.abspath(output_dir))
@@ -246,7 +302,7 @@ def run_calcified_demo(output_dir: str = "output_calcified"):
     num_samples = 2048
     sampling_freq = 40e6
 
-    print("\n[1/7] 生成含钙化斑块的合成 RF 数据...")
+    print("\n[1/8] 生成含钙化斑块的合成 RF 数据...")
     rf_frames = generate_calcified_plaque_rf_data(
         num_frames=num_frames,
         num_lines=num_lines,
@@ -263,12 +319,12 @@ def run_calcified_demo(output_dir: str = "output_calcified"):
     )
     print(f"  生成 {num_frames} 帧数据（含钙化斑块 + 声影死区）")
 
-    print("\n[2/7] Hilbert 变换提取包络...")
+    print("\n[2/8] Hilbert 变换提取包络...")
     hilbert_processor = HilbertProcessor()
     envelope_frames = [hilbert_processor.process_frame(f) for f in rf_frames]
     print("  完成")
 
-    print("\n[3/7] 声影检测...")
+    print("\n[3/8] 声影检测...")
     shadow_detector = AcousticShadowDetector(
         energy_threshold=0.02,
         variance_threshold=0.01,
@@ -281,7 +337,7 @@ def run_calcified_demo(output_dir: str = "output_calcified"):
     print(f"  声影区域占比: {shadow_fraction:.1f}%")
     print(f"  受影响扫描线数: {np.sum(shadow_lines)}/{num_lines}")
 
-    print("\n[4/7] NURD 校正...")
+    print("\n[4/8] NURD 校正...")
     nurd_corrector = NURDCorrector(
         num_lines_target=num_lines,
         correlation_window=128,
@@ -293,7 +349,7 @@ def run_calcified_demo(output_dir: str = "output_calcified"):
     ]
     print("  完成")
 
-    print("\n[5/7] 时域互相关应变计算（含声影掩码门控 + Tikhonov 正则化）...")
+    print("\n[5/8] 时域互相关应变计算（含声影掩码门控 + Tikhonov 正则化）...")
     strain_calculator = StrainCalculator(
         window_size=64,
         window_overlap=0.75,
@@ -325,7 +381,7 @@ def run_calcified_demo(output_dir: str = "output_calcified"):
             f"有效应变均值={np.mean(valid_strain):.6f}"
         )
 
-    print("\n[6/7] 弹性系数计算...")
+    print("\n[6/8] 弹性系数计算...")
     if strain_results:
         segmenter = VesselLayerSegmenter()
         layer_data = segmenter.segment_layers(
@@ -346,7 +402,7 @@ def run_calcified_demo(output_dir: str = "output_calcified"):
         layer_data = None
         elasticity_map = None
 
-    print("\n[7/7] 生成可视化图表...")
+    print("\n[7/8] 生成基础可视化图表...")
     viz_config = VisualizationConfig(
         title="IVUS 血管壁弹性分析（含钙化斑块）",
         color_scale_strain="RdBu_r",
@@ -379,7 +435,8 @@ def run_calcified_demo(output_dir: str = "output_calcified"):
     visualizer.save_figure(ivus_unrolled, ivus_unrolled_path, format="html")
     print(f"  IVUS 展开图: {ivus_unrolled_path}")
 
-    if strain_results:
+    bayes_result = None
+    if strain_results and elasticity_map is not None:
         strain_fig = visualizer.create_strain_polar_chart(
             strain_results[0],
             layer_data=layer_data,
@@ -398,35 +455,91 @@ def run_calcified_demo(output_dir: str = "output_calcified"):
         visualizer.save_figure(strain_unrolled, strain_unrolled_path, format="html")
         print(f"  应变展开图: {strain_unrolled_path}")
 
-        if elasticity_map is not None:
-            elastic_fig = visualizer.create_elasticity_polar_chart(
-                elasticity_map,
-                strain_results[0].depth_centers,
-                strain_results[0].num_lines,
-                layer_data=layer_data,
-                title="弹性系数分布（声影区已掩码）",
-            )
-            elastic_path = os.path.join(output_dir, "calcified_elasticity_polar.html")
-            visualizer.save_figure(elastic_fig, elastic_path, format="html")
-            print(f"  弹性极坐标图: {elastic_path}")
+        elastic_fig = visualizer.create_elasticity_polar_chart(
+            elasticity_map,
+            strain_results[0].depth_centers,
+            strain_results[0].num_lines,
+            layer_data=layer_data,
+            title="弹性系数分布（声影区已掩码）",
+        )
+        elastic_path = os.path.join(output_dir, "calcified_elasticity_polar.html")
+        visualizer.save_figure(elastic_fig, elastic_path, format="html")
+        print(f"  弹性极坐标图: {elastic_path}")
 
-            elastic_unrolled = visualizer.create_elasticity_unrolled_chart(
-                elasticity_map,
-                strain_results[0].depth_centers,
-                strain_results[0].num_lines,
-                layer_data=layer_data,
-                title="弹性系数 - 展开图（声影区已掩码）",
-            )
-            elastic_unrolled_path = os.path.join(
-                output_dir, "calcified_elasticity_unrolled.html"
-            )
-            visualizer.save_figure(elastic_unrolled, elastic_unrolled_path, format="html")
-            print(f"  弹性展开图: {elastic_unrolled_path}")
+        elastic_unrolled = visualizer.create_elasticity_unrolled_chart(
+            elasticity_map,
+            strain_results[0].depth_centers,
+            strain_results[0].num_lines,
+            layer_data=layer_data,
+            title="弹性系数 - 展开图（声影区已掩码）",
+        )
+        elastic_unrolled_path = os.path.join(
+            output_dir, "calcified_elasticity_unrolled.html"
+        )
+        visualizer.save_figure(elastic_unrolled, elastic_unrolled_path, format="html")
+        print(f"  弹性展开图: {elastic_unrolled_path}")
+
+        # --- 贝叶斯推断（对钙化场景特别重要）---
+        print("\n[8/8] 贝叶斯脂质池推断 + P10/P90 置信带宽（含钙化+声影稳健版）...")
+        classifier = LipidPoolBayesianClassifier(
+            mcmc_samples=500,
+            burn_in_ratio=0.5,
+            thinning=2,
+            proposal_std=0.20,
+            spatial_prior_strength=0.9,
+            gradient_prior_strength=1.8,
+            seed=20260615,
+        )
+        sr = strain_results[0]
+        bayes_result = classifier.infer(
+            strain_matrix=sr.strain,
+            elasticity_map=elasticity_map,
+            depth_centers=sr.depth_centers,
+            shadow_mask=sr.shadow_mask,
+        )
+        lipid_valid = bayes_result.lipid_posterior_mean[np.isfinite(bayes_result.lipid_posterior_mean)]
+        mean_cap = np.nanmean(bayes_result.fibrous_cap_thickness_mean)
+        high = np.sum(bayes_result.risk_levels == "high")
+        mod = np.sum(bayes_result.risk_levels == "moderate")
+        low = np.sum(bayes_result.risk_levels == "low")
+        print(f"  MCMC 样本存储: {bayes_result.samples_stored}, 接受率: {bayes_result.acceptance_rate:.3f}")
+        print(f"  脂质池概率均值: {np.mean(lipid_valid) if len(lipid_valid) > 0 else 'N/A':.3f}")
+        print(f"  平均纤维帽厚度: {mean_cap:.3f} mm")
+        print(f"  风险分级: 高危={high}, 中危={mod}, 低危={low}")
+
+        lipid_polar = visualizer.create_lipid_posterior_polar_chart(
+            bayes_result,
+            layer_data=layer_data,
+            title="钙化场景脂质池概率 + P10/P90 置信带宽 (极坐标)",
+        )
+        lipid_polar_path = os.path.join(output_dir, "calcified_lipid_bayesian_polar.html")
+        visualizer.save_figure(lipid_polar, lipid_polar_path, format="html")
+        print(f"  脂质池极坐标置信带宽图: {lipid_polar_path}")
+
+        lipid_unrolled = visualizer.create_lipid_posterior_unrolled_chart(
+            bayes_result,
+            layer_data=layer_data,
+            title="钙化场景脂质池概率 + P10/P90 置信带宽 (展开图)",
+        )
+        lipid_unrolled_path = os.path.join(output_dir, "calcified_lipid_bayesian_unrolled.html")
+        visualizer.save_figure(lipid_unrolled, lipid_unrolled_path, format="html")
+        print(f"  脂质池展开式置信带宽图: {lipid_unrolled_path}")
+
+        risk_fig = visualizer.create_risk_summary_chart(
+            bayes_result,
+            title="钙化场景纤维帽厚度带宽 + 破裂风险分级",
+        )
+        risk_path = os.path.join(output_dir, "calcified_risk_summary.html")
+        visualizer.save_figure(risk_fig, risk_path, format="html")
+        print(f"  风险汇总图: {risk_path}")
+    else:
+        print("\n[8/8] 贝叶斯脂质池推断: 无有效数据，已跳过")
 
     print("\n" + "=" * 60)
     print("钙化斑块演示完成！输出目录:", os.path.abspath(output_dir))
-    print("✓ 声影掩码门控已启用 - 未发生 LinAlgError / NaN 爆炸")
-    print("✓ Tikhonov 正则化已启用 - 协方差矩阵保持正定")
+    print("[OK] 声影掩码门控已启用 - 未发生 LinAlgError / NaN 爆炸")
+    print("[OK] Tikhonov 正则化已启用 - 协方差矩阵保持正定")
+    print("[OK] 贝叶斯 MCMC 脂质池概率 + 置信带宽生成完毕")
     print("=" * 60)
 
 
