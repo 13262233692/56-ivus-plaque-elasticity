@@ -58,7 +58,10 @@ class HilbertProcessor:
         Returns:
             EnvelopeData: Hilbert 变换结果
         """
-        analytic_signal = hilbert(rf_data, axis=self.axis)
+        safe_data = rf_data.copy()
+        safe_data[~np.isfinite(safe_data)] = 0.0
+
+        analytic_signal = hilbert(safe_data, axis=self.axis)
 
         envelope = np.abs(analytic_signal)
 
@@ -70,6 +73,11 @@ class HilbertProcessor:
         instantaneous_freq = np.concatenate(
             [instantaneous_freq[:, 0:1], instantaneous_freq], axis=1
         )
+
+        shadow_mask = envelope < 1e-10
+        envelope[shadow_mask] = 0.0
+        instantaneous_phase[shadow_mask] = 0.0
+        instantaneous_freq[shadow_mask] = 0.0
 
         return EnvelopeData(
             frame_id=0,
@@ -244,11 +252,13 @@ class NURDCorrector:
 
         for i in range(num_lines):
             for j in range(num_lines):
-                similarity = np.corrcoef(
-                    envelope[i, : self.correlation_window],
-                    envelope[j, : self.correlation_window],
-                )[0, 1]
-                similarity_matrix[i, j] = similarity
+                seg_i = envelope[i, : self.correlation_window]
+                seg_j = envelope[j, : self.correlation_window]
+                if np.std(seg_i) < 1e-15 or np.std(seg_j) < 1e-15:
+                    similarity_matrix[i, j] = 0.0
+                else:
+                    similarity = np.corrcoef(seg_i, seg_j)[0, 1]
+                    similarity_matrix[i, j] = 0.0 if not np.isfinite(similarity) else similarity
 
         angular_positions = np.zeros(num_lines)
         current_angle = 0.0

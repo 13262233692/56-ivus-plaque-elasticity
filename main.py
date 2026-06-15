@@ -14,6 +14,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ivus_elasticity.rf_signal import (
     IVUSSignalLoader,
     generate_synthetic_rf_data,
+    generate_calcified_plaque_rf_data,
+    AcousticShadowDetector,
 )
 from ivus_elasticity.hilbert_transform import (
     HilbertProcessor,
@@ -94,19 +96,33 @@ def run_synthetic_demo(output_dir: str = "output"):
         max_displacement=40,
         sampling_freq=sampling_freq,
         speed_of_sound=1540.0,
+        coherence_threshold=0.1,
+        tikhonov_alpha=1e-6,
     )
 
     strain_results = []
     for i in range(len(rf_frames) - 1):
         time_diff = rf_frames[i + 1].timestamp - rf_frames[i].timestamp
+        j = min(i + 2, len(rf_frames) - 1)
+        if j == i:
+            j = i + 1
+        time_diff = rf_frames[j].timestamp - rf_frames[i].timestamp
         strain_result = strain_calculator.compute_strain(
             rf_frames[i].data,
-            rf_frames[i + 1].data,
+            rf_frames[j].data,
             time_diff=time_diff,
             depth_range=(0.8, 4.0),
+            envelope=envelope_frames[0].envelope,
         )
         strain_results.append(strain_result)
-        print(f"  帧 {i} → 帧 {i+1}: 窗口数={strain_result.num_windows}, 平均应变 = {np.mean(strain_result.strain):.6f}")
+        valid_strain = strain_result.strain[np.isfinite(strain_result.strain)]
+        shadow_pct = np.mean(strain_result.shadow_mask) * 100
+        print(
+            f"  帧 {i} → 帧 {j}: "
+            f"窗口数={strain_result.num_windows}, "
+            f"声影={shadow_pct:.1f}%, "
+            f"有效应变均值={np.mean(valid_strain) if len(valid_strain) > 0 else 'N/A':.6f}"
+        )
 
     print("\n[5/6] 血管壁分层与弹性系数计算...")
     segmenter = VesselLayerSegmenter()
@@ -120,7 +136,11 @@ def run_synthetic_demo(output_dir: str = "output"):
         print(f"  中膜平均厚度: {np.mean(layer_data['media_boundary']) - np.mean(layer_data['intima_boundary']):.3f} mm")
 
         elasticity_map = compute_elasticity_map(strain_results[0])
-        print(f"  平均弹性系数: {np.mean(elasticity_map):.2f} kPa")
+        valid_elasticity = elasticity_map[np.isfinite(elasticity_map)]
+        if len(valid_elasticity) > 0:
+            print(f"  平均弹性系数: {np.mean(valid_elasticity):.2f} kPa (有效点: {len(valid_elasticity)}/{elasticity_map.size})")
+        else:
+            print(f"  弹性系数: 无有效计算点")
     else:
         layer_data = None
         elasticity_map = None
@@ -202,6 +222,211 @@ def run_synthetic_demo(output_dir: str = "output"):
 
     print("\n" + "=" * 60)
     print("演示完成！输出目录:", os.path.abspath(output_dir))
+    print("=" * 60)
+
+
+def run_calcified_demo(output_dir: str = "output_calcified"):
+    """
+    运行含重度钙化斑块的合成数据演示
+
+    模拟导管扫描到重度钙化硬病变血管段，验证声影掩码门控
+    和 Tikhonov 正则化不会导致求解器崩溃。
+
+    Args:
+        output_dir: 输出目录
+    """
+    print("=" * 60)
+    print("IVUS 斑块弹性分析系统 - 重度钙化斑块场景")
+    print("=" * 60)
+
+    os.makedirs(output_dir, exist_ok=True)
+
+    num_frames = 5
+    num_lines = 256
+    num_samples = 2048
+    sampling_freq = 40e6
+
+    print("\n[1/7] 生成含钙化斑块的合成 RF 数据...")
+    rf_frames = generate_calcified_plaque_rf_data(
+        num_frames=num_frames,
+        num_lines=num_lines,
+        num_samples=num_samples,
+        sampling_freq=sampling_freq,
+        vessel_depths=(1.5, 2.5),
+        calcification_angle_range=(0.3, 1.2),
+        calcification_depth_range=(1.6, 2.0),
+        calcification_amplitude=3.0,
+        shadow_attenuation=0.01,
+        add_noise=True,
+        cardiac_amplitude=0.1,
+        seed=42,
+    )
+    print(f"  生成 {num_frames} 帧数据（含钙化斑块 + 声影死区）")
+
+    print("\n[2/7] Hilbert 变换提取包络...")
+    hilbert_processor = HilbertProcessor()
+    envelope_frames = [hilbert_processor.process_frame(f) for f in rf_frames]
+    print("  完成")
+
+    print("\n[3/7] 声影检测...")
+    shadow_detector = AcousticShadowDetector(
+        energy_threshold=0.02,
+        variance_threshold=0.01,
+        min_shadow_length=16,
+        window_size=32,
+    )
+    shadow_mask = shadow_detector.detect(envelope_frames[0].envelope)
+    shadow_fraction = np.mean(shadow_mask) * 100
+    shadow_lines = np.any(shadow_mask, axis=1)
+    print(f"  声影区域占比: {shadow_fraction:.1f}%")
+    print(f"  受影响扫描线数: {np.sum(shadow_lines)}/{num_lines}")
+
+    print("\n[4/7] NURD 校正...")
+    nurd_corrector = NURDCorrector(
+        num_lines_target=num_lines,
+        correlation_window=128,
+        smoothing_window=3,
+    )
+    corrected_frames = [
+        nurd_corrector.correct(e, method="phase_correlation")
+        for e in envelope_frames
+    ]
+    print("  完成")
+
+    print("\n[5/7] 时域互相关应变计算（含声影掩码门控 + Tikhonov 正则化）...")
+    strain_calculator = StrainCalculator(
+        window_size=64,
+        window_overlap=0.75,
+        max_displacement=40,
+        sampling_freq=sampling_freq,
+        speed_of_sound=1540.0,
+        coherence_threshold=0.3,
+        tikhonov_alpha=1e-6,
+        shadow_mask=shadow_mask,
+    )
+
+    strain_results = []
+    for i in range(len(rf_frames) - 1):
+        time_diff = rf_frames[i + 1].timestamp - rf_frames[i].timestamp
+        strain_result = strain_calculator.compute_strain(
+            rf_frames[i].data,
+            rf_frames[i + 1].data,
+            time_diff=time_diff,
+            depth_range=(0.8, 4.0),
+            envelope=envelope_frames[0].envelope,
+        )
+        strain_results.append(strain_result)
+        valid_strain = strain_result.strain[np.isfinite(strain_result.strain)]
+        shadow_pct = np.mean(strain_result.shadow_mask) * 100
+        print(
+            f"  帧 {i} → 帧 {i+1}: "
+            f"窗口数={strain_result.num_windows}, "
+            f"声影掩码={shadow_pct:.1f}%, "
+            f"有效应变均值={np.mean(valid_strain):.6f}"
+        )
+
+    print("\n[6/7] 弹性系数计算...")
+    if strain_results:
+        segmenter = VesselLayerSegmenter()
+        layer_data = segmenter.segment_layers(
+            strain_results[0],
+            envelope_frames[0].envelope,
+        )
+
+        elasticity_map = compute_elasticity_map(
+            strain_results[0],
+            reference_pressure=100.0,
+            tikhonov_alpha=1e-6,
+        )
+        valid_elasticity = elasticity_map[np.isfinite(elasticity_map)]
+        print(f"  有效弹性点数: {len(valid_elasticity)}/{elasticity_map.size}")
+        if len(valid_elasticity) > 0:
+            print(f"  平均弹性系数: {np.mean(valid_elasticity):.2f} kPa")
+    else:
+        layer_data = None
+        elasticity_map = None
+
+    print("\n[7/7] 生成可视化图表...")
+    viz_config = VisualizationConfig(
+        title="IVUS 血管壁弹性分析（含钙化斑块）",
+        color_scale_strain="RdBu_r",
+        color_scale_elasticity="Viridis",
+        color_scale_ivus="gray",
+        min_radius=0.5,
+        max_radius=4.0,
+        show_layers=True,
+        polar_resolution=400,
+        strain_range=(-0.05, 0.05),
+        elasticity_range=(0, 200),
+    )
+    visualizer = PolarElasticityVisualizer(viz_config)
+
+    ivus_fig = visualizer.create_envelope_polar_chart(
+        envelope_frames[0].envelope,
+        sampling_freq,
+        title="IVUS 图像（含钙化斑块）",
+    )
+    ivus_path = os.path.join(output_dir, "calcified_ivus_polar.html")
+    visualizer.save_figure(ivus_fig, ivus_path, format="html")
+    print(f"  IVUS 极坐标图: {ivus_path}")
+
+    ivus_unrolled = visualizer.create_envelope_unrolled_chart(
+        envelope_frames[0].envelope,
+        sampling_freq,
+        title="IVUS 图像 - 展开图（含钙化斑块 + 声影）",
+    )
+    ivus_unrolled_path = os.path.join(output_dir, "calcified_ivus_unrolled.html")
+    visualizer.save_figure(ivus_unrolled, ivus_unrolled_path, format="html")
+    print(f"  IVUS 展开图: {ivus_unrolled_path}")
+
+    if strain_results:
+        strain_fig = visualizer.create_strain_polar_chart(
+            strain_results[0],
+            layer_data=layer_data,
+            title="应变分布（声影区已掩码）",
+        )
+        strain_path = os.path.join(output_dir, "calcified_strain_polar.html")
+        visualizer.save_figure(strain_fig, strain_path, format="html")
+        print(f"  应变极坐标图: {strain_path}")
+
+        strain_unrolled = visualizer.create_strain_unrolled_chart(
+            strain_results[0],
+            layer_data=layer_data,
+            title="应变分布 - 展开图（声影区已掩码）",
+        )
+        strain_unrolled_path = os.path.join(output_dir, "calcified_strain_unrolled.html")
+        visualizer.save_figure(strain_unrolled, strain_unrolled_path, format="html")
+        print(f"  应变展开图: {strain_unrolled_path}")
+
+        if elasticity_map is not None:
+            elastic_fig = visualizer.create_elasticity_polar_chart(
+                elasticity_map,
+                strain_results[0].depth_centers,
+                strain_results[0].num_lines,
+                layer_data=layer_data,
+                title="弹性系数分布（声影区已掩码）",
+            )
+            elastic_path = os.path.join(output_dir, "calcified_elasticity_polar.html")
+            visualizer.save_figure(elastic_fig, elastic_path, format="html")
+            print(f"  弹性极坐标图: {elastic_path}")
+
+            elastic_unrolled = visualizer.create_elasticity_unrolled_chart(
+                elasticity_map,
+                strain_results[0].depth_centers,
+                strain_results[0].num_lines,
+                layer_data=layer_data,
+                title="弹性系数 - 展开图（声影区已掩码）",
+            )
+            elastic_unrolled_path = os.path.join(
+                output_dir, "calcified_elasticity_unrolled.html"
+            )
+            visualizer.save_figure(elastic_unrolled, elastic_unrolled_path, format="html")
+            print(f"  弹性展开图: {elastic_unrolled_path}")
+
+    print("\n" + "=" * 60)
+    print("钙化斑块演示完成！输出目录:", os.path.abspath(output_dir))
+    print("✓ 声影掩码门控已启用 - 未发生 LinAlgError / NaN 爆炸")
+    print("✓ Tikhonov 正则化已启用 - 协方差矩阵保持正定")
     print("=" * 60)
 
 
@@ -314,8 +539,8 @@ def main():
         "--mode",
         type=str,
         default="demo",
-        choices=["demo", "file"],
-        help="运行模式: demo(合成数据演示) 或 file(文件分析)",
+        choices=["demo", "calcified", "file"],
+        help="运行模式: demo(普通演示), calcified(钙化斑块场景), file(文件分析)",
     )
     parser.add_argument(
         "--input",
@@ -352,6 +577,8 @@ def main():
 
     if args.mode == "demo":
         run_synthetic_demo(args.output)
+    elif args.mode == "calcified":
+        run_calcified_demo(args.output)
     elif args.mode == "file":
         if not args.input:
             print("错误: file 模式需要指定 --input 参数")

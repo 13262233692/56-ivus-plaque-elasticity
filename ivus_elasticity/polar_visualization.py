@@ -66,7 +66,7 @@ class PolarElasticityVisualizer:
         num_lines: int,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """
-        将极坐标数据转换为笛卡尔坐标网格
+        将极坐标数据转换为笛卡尔坐标网格（NaN 安全）
 
         Args:
             data: 极坐标数据 [num_lines, num_depths]
@@ -76,6 +76,10 @@ class PolarElasticityVisualizer:
         Returns:
             tuple: (X 网格, Y 网格, Z 值网格)
         """
+        safe_data = data.copy()
+        nan_mask = ~np.isfinite(safe_data)
+        safe_data[nan_mask] = 0.0
+
         theta = np.linspace(0, 2 * np.pi, num_lines, endpoint=False)
         r = depths
 
@@ -94,9 +98,23 @@ class PolarElasticityVisualizer:
         mask = RI <= max_r
 
         points = np.column_stack([x.ravel(), y.ravel()])
-        values = data.ravel()
+        values = safe_data.ravel()
 
-        zi = griddata(points, values, (XI, YI), method="linear", fill_value=np.nan)
+        nan_points = nan_mask.ravel()
+        valid_points = ~nan_points
+
+        if np.sum(valid_points) < 3:
+            Z = np.full((res, res), np.nan)
+            Z[~mask] = np.nan
+            return XI, YI, Z
+
+        zi = griddata(
+            points[valid_points],
+            values[valid_points],
+            (XI, YI),
+            method="linear",
+            fill_value=np.nan,
+        )
 
         zi[~mask] = np.nan
 
